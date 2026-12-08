@@ -35,6 +35,10 @@
     "max_in_memory_records": 1024,
     "max_excerpt_chars": 240
   },
+  "ledger": {
+    "max_excerpt_chars": 240,
+    "hash_algorithm": "sha256"
+  },
   "storage": {
     "db_filename": "arbitration_docket.sqlite3",
     "busy_timeout_ms": 5000

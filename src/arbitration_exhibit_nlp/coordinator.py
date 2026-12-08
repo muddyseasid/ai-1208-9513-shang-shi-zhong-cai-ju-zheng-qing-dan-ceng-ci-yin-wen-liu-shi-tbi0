@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from dataclasses import dataclass, field
@@ -18,6 +19,12 @@ from .arbitration_wal_store import (
 )
 from .docket_stream_intake import DocketStreamIntake, IntakeConfig, IntakeSessionMetrics
 from .exhibit_tree_fsm import ExhibitTreeFsm, FsmConfig
+from .filing_receipt_ledger import (
+    FilingConflictError,
+    FilingReceipt,
+    FilingReceiptLedger,
+    LedgerConfig,
+)
 from .nested_quote_lexer import LexerConfig, NestedQuoteLexer
 from .tree_emit_arbiter import (
     ArbiterConfig,
@@ -39,6 +46,7 @@ class PipelineConfig:
     guard: GuardConfig = field(default_factory=GuardConfig)
     arbiter: ArbiterConfig = field(default_factory=ArbiterConfig)
     vault: VaultConfig = field(default_factory=VaultConfig)
+    ledger: LedgerConfig = field(default_factory=LedgerConfig)
     db_filename: str = "arbitration_docket.sqlite3"
     busy_timeout_ms: int = 5000
 
@@ -46,6 +54,7 @@ class PipelineConfig:
     def from_json_file(cls, path: Path) -> PipelineConfig:
         raw = json.loads(path.read_text(encoding="utf-8"))
         storage = raw.get("storage", {})
+        ledger_raw = raw.get("ledger", {})
         return cls(
             intake=IntakeConfig(**raw.get("intake", {})),
             decoder=DecoderConfig(**raw.get("decoder", {})),
@@ -54,6 +63,7 @@ class PipelineConfig:
             guard=GuardConfig(**raw.get("guard", {})),
             arbiter=ArbiterConfig(**raw.get("arbiter", {})),
             vault=VaultConfig(**raw.get("vault", {})),
+            ledger=LedgerConfig(**ledger_raw),
             db_filename=str(storage.get("db_filename", "arbitration_docket.sqlite3")),
             busy_timeout_ms=int(storage.get("busy_timeout_ms", 5000)),
         )
@@ -85,6 +95,23 @@ class IngestChunkReport:
             "quarantined_items": [q.to_dict() for q in self.quarantined_items],
             "pending_depth": self.pending_depth,
             "eof": self.eof,
+        }
+
+
+@dataclass(frozen=True)
+class FilingSubmissionResult:
+    """Outcome of a clerk filing: receipt plus the streaming report behind it."""
+
+    receipt: FilingReceipt
+    report: IngestChunkReport | None
+    replayed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "receipt": self.receipt.to_dict(),
+            "checklist": self.receipt.to_checklist(),
+            "replayed": self.replayed,
+            "report": self.report.to_dict() if self.report is not None else None,
         }
 
 
@@ -121,6 +148,7 @@ class ArbitrationStreamPipeline:
         self.guard = AnchorConsistencyGuard(self.wal_store, self.config.guard)
         self.arbiter = TreeEmitArbiter(self.wal_store, self.guard, self.config.arbiter)
         self.vault = UnclosedCiteVault(self.wal_store, self.config.vault)
+        self.receipt_ledger = FilingReceiptLedger(self.wal_store, self.config.ledger)
         self._processors: dict[str, _SessionProcessors] = {}
 
     @staticmethod
@@ -153,6 +181,7 @@ class ArbitrationStreamPipeline:
                 rules=rules,
                 expected_current_revision=expected_current_revision,
             )
+            self.receipt_ledger.mark_superseded(docket_id, revision)
             isolated = self._quarantine_invalidated_sessions(invalidated_ids, revision)
             return record, isolated
 
@@ -168,6 +197,7 @@ class ArbitrationStreamPipeline:
                 target_revision=target_revision,
                 expected_current_revision=expected_current_revision,
             )
+            self.receipt_ledger.mark_superseded(docket_id, target_revision)
             isolated = self._quarantine_invalidated_sessions(invalidated_ids, target_revision)
             return record, isolated
 
@@ -266,6 +296,148 @@ class ArbitrationStreamPipeline:
     ) -> list[QuarantineEntryRecord]:
         return self.wal_store.list_quarantined(docket_id=docket_id, session_id=session_id)
 
+    # ------------------------------------------------------------------
+    # Clerk filing: idempotent submission with verifiable receipt ledger
+    # ------------------------------------------------------------------
+
+    def submit_filing(
+        self,
+        submission_id: str,
+        docket_id: str,
+        payload: bytes | bytearray | memoryview,
+        session_id: str | None = None,
+    ) -> FilingSubmissionResult:
+        """File one complete submission and return an authoritative receipt.
+
+        A byte-identical retransmission under the same ``submission_id`` short-circuits to the
+        stored receipt without re-parsing or re-committing anything. A retransmission whose
+        bytes differ (e.g. swapped page numbers or a citation switched to withdrawn evidence)
+        raises :class:`FilingConflictError`; the original receipt remains untouched. When the
+        docket revision races ahead mid-ingest the receipt finalizes as SUPERSEDED and never
+        becomes effective.
+        """
+        raw = bytes(payload)
+        sid = session_id or f"filing-{submission_id}"
+        with self._lock:
+            bound_revision = self.wal_store.get_active_revision_id(docket_id)
+            if bound_revision is None:
+                raise KeyError(f"cannot file into unknown docket={docket_id}")
+
+            receipt, is_replay = self.receipt_ledger.register_submission(
+                submission_id=submission_id,
+                docket_id=docket_id,
+                bound_revision=bound_revision,
+                session_id=sid,
+                payload=raw,
+            )
+            if is_replay:
+                return FilingSubmissionResult(receipt=receipt, report=None, replayed=True)
+
+            self.open_session(sid, docket_id)
+            try:
+                report = self.ingest_chunk(sid, raw, eof=True)
+                accepted: list[dict[str, Any]] = []
+                deduplicated: list[dict[str, Any]] = []
+                rejected: list[dict[str, Any]] = []
+                self._collect_receipt_items(sid, report, accepted, deduplicated, rejected)
+                active_revision = self.wal_store.get_active_revision_id(docket_id)
+                finalized = self.receipt_ledger.finalize_submission(
+                    submission_id=submission_id,
+                    docket_id=docket_id,
+                    bound_revision=bound_revision,
+                    accepted=accepted,
+                    deduplicated=deduplicated,
+                    rejected=rejected,
+                    active_revision=active_revision,
+                )
+            finally:
+                if sid in self._processors:
+                    self.close_session(sid)
+            return FilingSubmissionResult(receipt=finalized, report=report, replayed=False)
+
+    def get_receipt(self, docket_id: str, submission_id: str) -> FilingReceipt:
+        return self.receipt_ledger.load_receipt(docket_id, submission_id)
+
+    def list_receipts(self, docket_id: str) -> list[FilingReceipt]:
+        return self.receipt_ledger.list_receipts(docket_id)
+
+    def get_clerk_checklist(self, docket_id: str, submission_id: str) -> dict[str, Any]:
+        return self.receipt_ledger.load_receipt(docket_id, submission_id).to_checklist()
+
+    def _collect_receipt_items(
+        self,
+        session_id: str,
+        report: IngestChunkReport,
+        accepted: list[dict[str, Any]],
+        deduplicated: list[dict[str, Any]],
+        rejected: list[dict[str, Any]],
+    ) -> None:
+        """Map committed/deduplicated/quarantined outcomes onto receipt checklist line items."""
+        seen_uids: set[str] = set()
+        # Committed and idempotently replayed index nodes map to accepted / deduplicated lines.
+        for event in report.emitted_events:
+            if event.node_uid in seen_uids:
+                continue
+            seen_uids.add(event.node_uid)
+            entry = {
+                "node_kind": event.node_kind,
+                "exhibit_id": event.exhibit_id,
+                "section_path": event.section_path,
+                "page_start": event.page_start,
+                "page_end": event.page_end,
+                "byte_start": event.byte_start,
+                "byte_end": event.byte_end,
+                "char_start": event.char_start,
+                "char_end": event.char_end,
+                "fingerprint": self._event_fingerprint(event),
+                "idempotency_key": event.idempotency_key,
+                "node_uid": event.node_uid,
+                "emit_mode": event.emit_mode.value,
+            }
+            if event.deduplicated:
+                deduplicated.append(entry)
+            else:
+                accepted.append(entry)
+
+        # Quarantined items (revoked/withdrawn evidence, page tampering, stale frames, ...)
+        # become rejected lines. Multiple reasons at the same position are retained individually.
+        for item in report.quarantined_items:
+            rejected.append(
+                {
+                    "node_kind": "quarantine",
+                    "exhibit_id": "",
+                    "section_path": (),
+                    "page_start": 0,
+                    "page_end": 0,
+                    "byte_start": item.byte_offset,
+                    "byte_end": item.byte_offset,
+                    "char_start": item.char_offset,
+                    "char_end": item.char_offset,
+                    "fingerprint": self._quarantine_fingerprint(item),
+                    "idempotency_key": item.record_id,
+                    "node_uid": item.record_id,
+                    "emit_mode": "rejected",
+                    "fault_code": item.fault_code,
+                    "reason": item.reason,
+                }
+            )
+
+    def _event_fingerprint(self, event: EmittedTreeEvent) -> str:
+        raw = (
+            f"{event.node_kind}|{event.exhibit_id}|{'.'.join(event.section_path)}|"
+            f"{event.page_start}|{event.page_end}|{event.byte_start}:{event.byte_end}|"
+            f"{event.char_start}:{event.char_end}|{event.idempotency_key}"
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _quarantine_fingerprint(item: VaultedCitation) -> str:
+        raw = (
+            f"{item.fault_code}|{item.byte_offset}|{item.char_offset}|{item.revision}|"
+            f"{item.raw_excerpt}|{item.reason}"
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
     def health_summary(self) -> dict[str, Any]:
         return {
             "ok": True,
@@ -276,7 +448,6 @@ class ArbitrationStreamPipeline:
             "arbiter": self.arbiter.stats(),
             "vault": self.vault.summary().to_dict(),
         }
-
     def _drain_and_process(
         self,
         session_id: str,

@@ -201,6 +201,110 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertEqual(st_400, 400)
         self.assertFalse(body_400["ok"])
 
+    def _publish_filing_docket(self) -> None:
+        self._request(
+            "POST",
+            "/api/v1/revisions",
+            {
+                "docket_id": "HTTP-FILE",
+                "revision": "rev-1",
+                "exhibits": [
+                    {"exhibit_id": "E-01", "title": "主合同", "page_min": 1, "page_max": 20, "status": "valid"},
+                    {"exhibit_id": "E-05", "title": "撤回备忘录", "page_min": 1, "page_max": 30, "status": "revoked"},
+                ],
+            },
+        )
+
+    def test_http_filing_receipt_replay_and_clerk_checklist(self) -> None:
+        self._publish_filing_docket()
+        text = "[P12] §1.1 {exhibit:E-01 pages=12 idem=HF-1 «主合同条款»}\n"
+        st1, body1 = self._request(
+            "POST",
+            "/api/v1/filings",
+            {"submission_id": "HS-1", "docket_id": "HTTP-FILE", "text": text},
+        )
+        self.assertEqual(st1, 201)
+        self.assertEqual(body1["receipt"]["status"], "valid")
+        self.assertTrue(body1["receipt"]["effective"])
+        self.assertEqual(body1["checklist"]["line_total"], 1)
+
+        st2, body2 = self._request(
+            "POST",
+            "/api/v1/filings",
+            {"submission_id": "HS-1", "docket_id": "HTTP-FILE", "text": text},
+        )
+        self.assertEqual(st2, 200)
+        self.assertTrue(body2["replayed"])
+        self.assertEqual(body2["receipt"]["content_hash"], body1["receipt"]["content_hash"])
+
+        st_list, listed = self._request("GET", "/api/v1/dockets/HTTP-FILE/receipts")
+        self.assertEqual(st_list, 200)
+        self.assertEqual(listed["count"], 1)
+
+        st_get, detail = self._request("GET", "/api/v1/dockets/HTTP-FILE/receipts/HS-1")
+        self.assertEqual(st_get, 200)
+        self.assertEqual(detail["checklist"]["lines"][0]["exhibit_id"], "E-01")
+        self.assertTrue(detail["receipt"]["attempts"])
+
+    def test_http_filing_tamper_conflict_and_revoked_evidence_rejection(self) -> None:
+        self._publish_filing_docket()
+        text = "[P12] §1.1 {exhibit:E-01 pages=12 idem=HT-1 «原始引文»}\n"
+        st_ok, _ = self._request(
+            "POST",
+            "/api/v1/filings",
+            {"submission_id": "HS-2", "docket_id": "HTTP-FILE", "text": text},
+        )
+        self.assertEqual(st_ok, 201)
+
+        tampered = text.replace("pages=12", "pages=19")
+        st_conf, conflict = self._request(
+            "POST",
+            "/api/v1/filings",
+            {"submission_id": "HS-2", "docket_id": "HTTP-FILE", "text": tampered},
+        )
+        self.assertEqual(st_conf, 409)
+        self.assertEqual(conflict["code"], "filing_content_conflict")
+        self.assertNotEqual(conflict["expected_hash"], conflict["actual_hash"])
+
+        st_rej, rejected = self._request(
+            "POST",
+            "/api/v1/filings",
+            {
+                "submission_id": "HS-3",
+                "docket_id": "HTTP-FILE",
+                "text": "[P13] §1.2 {exhibit:E-05 pages=13 idem=HT-2 «引用撤回证据»}\n",
+            },
+        )
+        self.assertEqual(st_rej, 201)
+        self.assertEqual(rejected["receipt"]["status"], "rejected")
+        self.assertFalse(rejected["receipt"]["effective"])
+        fault_codes = [i["fault_code"] for i in rejected["checklist"]["lines"] if i["status"] == "rejected"]
+        self.assertIn("exh_revoked", fault_codes)
+
+    def test_http_filing_receipt_superseded_on_concurrent_revision_upgrade(self) -> None:
+        self._publish_filing_docket()
+        # a pending receipt bound to rev-1 loses the race to rev-2
+        self.pipeline.receipt_ledger.register_submission(
+            "HS-RACE", "HTTP-FILE", "rev-1", "sess-race", b"pending"
+        )
+        st_up, upgrade = self._request(
+            "POST",
+            "/api/v1/revisions",
+            {
+                "docket_id": "HTTP-FILE",
+                "revision": "rev-2",
+                "expected_current_revision": "rev-1",
+                "exhibits": [
+                    {"exhibit_id": "E-01", "title": "主合同", "page_min": 1, "page_max": 22, "status": "valid"},
+                ],
+            },
+        )
+        self.assertEqual(st_up, 201)
+        self.assertTrue(upgrade["ok"])
+        _, detail = self._request("GET", "/api/v1/dockets/HTTP-FILE/receipts/HS-RACE")
+        self.assertEqual(detail["receipt"]["status"], "superseded")
+        self.assertFalse(detail["receipt"]["effective"])
+
 
 if __name__ == "__main__":
     unittest.main()

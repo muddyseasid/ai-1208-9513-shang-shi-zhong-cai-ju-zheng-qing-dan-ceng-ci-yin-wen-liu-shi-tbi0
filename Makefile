@@ -1,4 +1,4 @@
-.PHONY: test demo bench fuzz serve clean
+.PHONY: test demo filing bench fuzz serve clean
 
 PYTHON ?= python3
 export PYTHONPATH := src
@@ -8,6 +8,9 @@ test:
 
 demo:
 	$(PYTHON) -m arbitration_exhibit_nlp.cli demo
+
+filing:
+	$(PYTHON) -m arbitration_exhibit_nlp.cli filing
 
 bench:
 	$(PYTHON) -m arbitration_exhibit_nlp.cli bench --items 600

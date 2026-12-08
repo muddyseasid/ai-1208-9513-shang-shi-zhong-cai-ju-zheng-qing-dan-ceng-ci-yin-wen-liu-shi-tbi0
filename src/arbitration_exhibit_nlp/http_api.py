@@ -17,6 +17,7 @@ from .arbitration_wal_store import (
 )
 from .coordinator import ArbitrationStreamPipeline
 from .docket_stream_intake import BackpressureError
+from .filing_receipt_ledger import FilingConflictError
 
 ROUTE_TABLE = [
     {"method": "GET", "path": "/healthz", "summary": "Service and WAL store health check"},
@@ -25,8 +26,11 @@ ROUTE_TABLE = [
     {"method": "POST", "path": "/api/v1/revisions", "summary": "Publish or upgrade docket exhibit revision"},
     {"method": "POST", "path": "/api/v1/revisions/rollback", "summary": "Roll back docket revision and isolate stale sessions"},
     {"method": "POST", "path": "/api/v1/streams/ingest", "summary": "Ingest chunked or complete citation byte stream"},
+    {"method": "POST", "path": "/api/v1/filings", "summary": "Submit an idempotent filing and get a verifiable receipt"},
     {"method": "GET", "path": "/api/v1/dockets/{docket_id}/tree", "summary": "Query committed dual-anchor citation index tree"},
     {"method": "GET", "path": "/api/v1/dockets/{docket_id}/quarantine", "summary": "Query isolated malformed or stale citations"},
+    {"method": "GET", "path": "/api/v1/dockets/{docket_id}/receipts", "summary": "List filing receipts for a docket"},
+    {"method": "GET", "path": "/api/v1/dockets/{docket_id}/receipts/{submission_id}", "summary": "Fetch one receipt and its clerk intake checklist"},
 ]
 
 
@@ -98,6 +102,33 @@ class ArbitrationRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            if resource == "receipts":
+                receipts = self.server.pipeline.list_receipts(docket_id)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "docket_id": docket_id,
+                        "count": len(receipts),
+                        "receipts": [r.to_dict(include_items=False, include_attempts=False) for r in receipts],
+                    },
+                )
+                return
+
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 6 and parts[:3] == ["api", "v1", "dockets"] and parts[4] == "receipts":
+            docket_id = parts[3]
+            submission_id = parts[5]
+            receipt = self.server.pipeline.get_receipt(docket_id, submission_id)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "receipt": receipt.to_dict(),
+                    "checklist": receipt.to_checklist(),
+                },
+            )
+            return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"route not found: {path}"})
 
@@ -120,6 +151,23 @@ class ArbitrationRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/streams/ingest":
                 self._handle_ingest_stream(body)
                 return
+            if path == "/api/v1/filings":
+                self._handle_submit_filing(body)
+                return
+        except FilingConflictError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "code": "filing_content_conflict",
+                    "submission_id": exc.submission_id,
+                    "expected_hash": exc.expected_hash,
+                    "actual_hash": exc.actual_hash,
+                    "mismatch": exc.mismatch,
+                },
+            )
+            return
         except RevisionConflictError as exc:
             self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc), "code": "revision_conflict"})
             return
@@ -201,6 +249,29 @@ class ArbitrationRequestHandler(BaseHTTPRequestHandler):
         if eof:
             self.server.pipeline.close_session(session_id)
         self._send_json(HTTPStatus.OK, {"ok": True, "report": report.to_dict()})
+
+    def _handle_submit_filing(self, body: dict[str, Any]) -> None:
+        submission_id = str(body.get("submission_id", "")).strip()
+        docket_id = str(body.get("docket_id", "")).strip()
+        if not submission_id or not docket_id:
+            raise ValueError("submission_id and docket_id are required")
+
+        if body.get("payload_b64") is not None:
+            payload = base64.b64decode(str(body["payload_b64"]))
+        elif body.get("text") is not None:
+            payload = str(body["text"]).encode("utf-8")
+        else:
+            raise ValueError("provide either 'text' or 'payload_b64'")
+
+        session_id = str(body["session_id"]).strip() if body.get("session_id") else None
+        result = self.server.pipeline.submit_filing(
+            submission_id=submission_id,
+            docket_id=docket_id,
+            payload=payload,
+            session_id=session_id,
+        )
+        status = HTTPStatus.OK if result.replayed else HTTPStatus.CREATED
+        self._send_json(status, {"ok": True, **result.to_dict()})
 
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))

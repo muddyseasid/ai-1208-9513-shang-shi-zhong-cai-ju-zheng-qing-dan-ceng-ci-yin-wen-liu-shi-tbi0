@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -124,13 +125,82 @@ class ArbitrationWalStore:
             char_offset INTEGER NOT NULL,
             raw_excerpt TEXT NOT NULL,
             reason TEXT NOT NULL,
+            content_digest TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_quarantine_docket
             ON quarantine_records(docket_id, session_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_quarantine_position
+            ON quarantine_records(docket_id, byte_offset, char_offset, fault_code);
+        CREATE TABLE IF NOT EXISTS filing_receipts (
+            submission_id TEXT NOT NULL,
+            docket_id TEXT NOT NULL,
+            bound_revision TEXT NOT NULL,
+            status TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            byte_count INTEGER NOT NULL,
+            item_count INTEGER NOT NULL DEFAULT 0,
+            accepted_count INTEGER NOT NULL DEFAULT 0,
+            deduplicated_count INTEGER NOT NULL DEFAULT 0,
+            rejected_count INTEGER NOT NULL DEFAULT 0,
+            session_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            finalized_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (docket_id, submission_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_receipts_docket_status
+            ON filing_receipts(docket_id, status, created_at);
+        CREATE TABLE IF NOT EXISTS receipt_line_items (
+            docket_id TEXT NOT NULL,
+            submission_id TEXT NOT NULL,
+            item_seq INTEGER NOT NULL,
+            node_kind TEXT NOT NULL,
+            exhibit_id TEXT NOT NULL,
+            section_path_json TEXT NOT NULL,
+            page_start INTEGER NOT NULL,
+            page_end INTEGER NOT NULL,
+            byte_start INTEGER NOT NULL,
+            byte_end INTEGER NOT NULL,
+            char_start INTEGER NOT NULL,
+            char_end INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            node_uid TEXT NOT NULL,
+            status TEXT NOT NULL,
+            emit_mode TEXT NOT NULL,
+            fault_code TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (docket_id, submission_id, item_seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_line_items_submission
+            ON receipt_line_items(docket_id, submission_id, item_seq);
+        CREATE TABLE IF NOT EXISTS receipt_attempts (
+            attempt_id TEXT PRIMARY KEY,
+            docket_id TEXT NOT NULL,
+            submission_id TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            observed_hash TEXT NOT NULL,
+            byte_count INTEGER NOT NULL,
+            detail TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_attempts_submission
+            ON receipt_attempts(docket_id, submission_id, created_at);
         """
         with self._lock:
             self._conn.executescript(ddl)
+            self._migrate_legacy_schema()
+
+    def _migrate_legacy_schema(self) -> None:
+        """Add columns introduced after the initial environment snapshot (idempotent)."""
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(quarantine_records)").fetchall()
+        }
+        if "content_digest" not in columns:
+            self._conn.execute(
+                "ALTER TABLE quarantine_records ADD COLUMN content_digest TEXT NOT NULL DEFAULT ''"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -540,17 +610,23 @@ class ArbitrationWalStore:
         reason: str,
     ) -> QuarantineEntryRecord:
         now = _utc_iso()
-        digest = hashlib.sha256(
-            f"{session_id}|{docket_id}|{revision}|{fault_code}|{byte_offset}|{char_offset}|{raw_excerpt}".encode("utf-8")
-        ).hexdigest()[:20]
-        record_id = f"qr-{digest}"
+        trimmed_excerpt = raw_excerpt[:240]
+        trimmed_reason = reason[:400]
+        # Content digest identifies *what* was isolated; the primary key is a unique attempt id
+        # so repeated faults at the same position with different reasons are all retained and
+        # remain queryable after a process restart (no INSERT OR REPLACE collapse).
+        content_digest = hashlib.sha256(
+            f"{session_id}|{docket_id}|{revision}|{fault_code}|{byte_offset}|{char_offset}|"
+            f"{trimmed_excerpt}|{trimmed_reason}".encode("utf-8")
+        ).hexdigest()
+        record_id = f"qr-{uuid.uuid4().hex[:24]}"
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 self._conn.execute(
-                    "INSERT OR REPLACE INTO quarantine_records "
+                    "INSERT INTO quarantine_records "
                     "(record_id, session_id, docket_id, revision, fault_code, byte_offset, char_offset, "
-                    "raw_excerpt, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "raw_excerpt, reason, content_digest, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record_id,
                         session_id,
@@ -559,8 +635,9 @@ class ArbitrationWalStore:
                         fault_code,
                         int(byte_offset),
                         int(char_offset),
-                        raw_excerpt[:240],
-                        reason[:400],
+                        trimmed_excerpt,
+                        trimmed_reason,
+                        content_digest,
                         now,
                     ),
                 )
@@ -576,8 +653,8 @@ class ArbitrationWalStore:
             fault_code=fault_code,
             byte_offset=int(byte_offset),
             char_offset=int(char_offset),
-            raw_excerpt=raw_excerpt[:240],
-            reason=reason[:400],
+            raw_excerpt=trimmed_excerpt,
+            reason=trimmed_reason,
             created_at=now,
         )
 
@@ -667,6 +744,252 @@ class ArbitrationWalStore:
             ).fetchall()
             return [self.get_revision(docket_id, str(r["revision"])) for r in rows]
 
+    # ------------------------------------------------------------------
+    # Filing receipt ledger (durable, restart-surviving intake checklist)
+    # ------------------------------------------------------------------
+
+    def get_receipt_row(self, docket_id: str, submission_id: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM filing_receipts WHERE docket_id = ? AND submission_id = ?",
+                (docket_id, submission_id),
+            ).fetchone()
+
+    def insert_receipt(
+        self,
+        submission_id: str,
+        docket_id: str,
+        bound_revision: str,
+        status: str,
+        content_hash: str,
+        byte_count: int,
+        session_id: str,
+    ) -> None:
+        now = _utc_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "INSERT INTO filing_receipts "
+                    "(submission_id, docket_id, bound_revision, status, content_hash, byte_count, "
+                    "item_count, accepted_count, deduplicated_count, rejected_count, session_id, "
+                    "created_at, finalized_at) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, '')",
+                    (
+                        submission_id,
+                        docket_id,
+                        bound_revision,
+                        status,
+                        content_hash,
+                        int(byte_count),
+                        session_id,
+                        now,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def record_receipt_attempt(
+        self,
+        docket_id: str,
+        submission_id: str,
+        outcome: str,
+        observed_hash: str,
+        byte_count: int,
+        detail: str,
+    ) -> str:
+        attempt_id = f"att-{uuid.uuid4().hex[:24]}"
+        now = _utc_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "INSERT INTO receipt_attempts "
+                    "(attempt_id, docket_id, submission_id, outcome, observed_hash, byte_count, detail, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        attempt_id,
+                        docket_id,
+                        submission_id,
+                        outcome,
+                        observed_hash,
+                        int(byte_count),
+                        detail[:600],
+                        now,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return attempt_id
+
+    def replace_receipt_line_items(
+        self,
+        docket_id: str,
+        submission_id: str,
+        items: Sequence[dict[str, Any]],
+    ) -> None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "DELETE FROM receipt_line_items WHERE docket_id = ? AND submission_id = ?",
+                    (docket_id, submission_id),
+                )
+                for item in items:
+                    self._conn.execute(
+                        "INSERT INTO receipt_line_items "
+                        "(docket_id, submission_id, item_seq, node_kind, exhibit_id, section_path_json, "
+                        "page_start, page_end, byte_start, byte_end, char_start, char_end, fingerprint, "
+                        "idempotency_key, node_uid, status, emit_mode, fault_code, reason) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            docket_id,
+                            submission_id,
+                            int(item["item_seq"]),
+                            str(item["node_kind"]),
+                            str(item["exhibit_id"]),
+                            json.dumps(list(item["section_path"]), ensure_ascii=False),
+                            int(item["page_start"]),
+                            int(item["page_end"]),
+                            int(item["byte_start"]),
+                            int(item["byte_end"]),
+                            int(item["char_start"]),
+                            int(item["char_end"]),
+                            str(item["fingerprint"]),
+                            str(item["idempotency_key"]),
+                            str(item["node_uid"]),
+                            str(item["status"]),
+                            str(item["emit_mode"]),
+                            str(item.get("fault_code", "")),
+                            str(item.get("reason", "")),
+                        ),
+                    )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def finalize_receipt(
+        self,
+        docket_id: str,
+        submission_id: str,
+        status: str,
+        item_count: int,
+        accepted_count: int,
+        deduplicated_count: int,
+        rejected_count: int,
+    ) -> None:
+        now = _utc_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "UPDATE filing_receipts SET status = ?, item_count = ?, accepted_count = ?, "
+                    "deduplicated_count = ?, rejected_count = ?, finalized_at = ? "
+                    "WHERE docket_id = ? AND submission_id = ?",
+                    (
+                        status,
+                        int(item_count),
+                        int(accepted_count),
+                        int(deduplicated_count),
+                        int(rejected_count),
+                        now,
+                        docket_id,
+                        submission_id,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def mark_receipts_superseded(self, docket_id: str, active_revision: str) -> list[str]:
+        """Invalidate non-terminal receipts still bound to a revision that is no longer active."""
+        now = _utc_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                # On the very first revision publish there is no predecessor, so no receipt can
+                # be stale yet. Only invalidate when another revision had previously been active.
+                had_prior = self._conn.execute(
+                    "SELECT 1 FROM docket_revisions WHERE docket_id = ? AND revision != ? LIMIT 1",
+                    (docket_id, active_revision),
+                ).fetchone()
+                if had_prior is None:
+                    self._conn.execute("COMMIT")
+                    return []
+                rows = self._conn.execute(
+                    "SELECT submission_id FROM filing_receipts "
+                    "WHERE docket_id = ? AND status = ? AND bound_revision != ?",
+                    (docket_id, "pending", active_revision),
+                ).fetchall()
+                submission_ids = [str(r["submission_id"]) for r in rows]
+                if submission_ids:
+                    self._conn.execute(
+                        "UPDATE filing_receipts SET status = ?, finalized_at = ? "
+                        "WHERE docket_id = ? AND status = ? AND bound_revision != ?",
+                        ("superseded", now, docket_id, "pending", active_revision),
+                    )
+                    self._conn.executemany(
+                        "INSERT INTO receipt_attempts "
+                        "(attempt_id, docket_id, submission_id, outcome, observed_hash, byte_count, detail, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+                        [
+                            (
+                                f"att-{uuid.uuid4().hex[:24]}",
+                                docket_id,
+                                sid,
+                                "superseded",
+                                "",
+                                f"bound revision no longer active; active={active_revision}",
+                                now,
+                            )
+                            for sid in submission_ids
+                        ],
+                    )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return submission_ids
+
+    def list_receipts(self, docket_id: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM filing_receipts WHERE docket_id = ? ORDER BY created_at ASC",
+                (docket_id,),
+            ).fetchall()
+
+    def list_receipt_line_items(self, docket_id: str, submission_id: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM receipt_line_items WHERE docket_id = ? AND submission_id = ? ORDER BY item_seq ASC",
+                (docket_id, submission_id),
+            ).fetchall()
+
+    def list_receipt_attempts(self, docket_id: str, submission_id: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM receipt_attempts WHERE docket_id = ? AND submission_id = ? ORDER BY created_at ASC",
+                (docket_id, submission_id),
+            ).fetchall()
+
+    @staticmethod
+    def _row_to_checkpoint(row: sqlite3.Row) -> SessionCheckpoint:
+        return SessionCheckpoint(
+            session_id=str(row["session_id"]),
+            docket_id=str(row["docket_id"]),
+            bound_revision=str(row["bound_revision"]),
+            state=SessionLifecycle(str(row["state"])),
+            byte_watermark=int(row["byte_watermark"]),
+            char_watermark=int(row["char_watermark"]),
+            last_page=int(row["last_page"]),
+            updated_at=str(row["updated_at"]),
+        )
+
     def existing_idempotency_keys(
         self,
         docket_id: str,
@@ -684,16 +1007,3 @@ class ArbitrationWalStore:
                 [docket_id, revision, *unique_keys],
             ).fetchall()
             return {str(r["idempotency_key"]) for r in rows}
-
-    @staticmethod
-    def _row_to_checkpoint(row: sqlite3.Row) -> SessionCheckpoint:
-        return SessionCheckpoint(
-            session_id=str(row["session_id"]),
-            docket_id=str(row["docket_id"]),
-            bound_revision=str(row["bound_revision"]),
-            state=SessionLifecycle(str(row["state"])),
-            byte_watermark=int(row["byte_watermark"]),
-            char_watermark=int(row["char_watermark"]),
-            last_page=int(row["last_page"]),
-            updated_at=str(row["updated_at"]),
-        )

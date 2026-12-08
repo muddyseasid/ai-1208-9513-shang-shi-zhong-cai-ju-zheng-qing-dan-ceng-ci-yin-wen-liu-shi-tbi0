@@ -10,6 +10,8 @@
 - **任意切分等价词法与层次状态机**：无论是单字节流式输入、随机块长流式输入还是整段输入，均产出逐字段一致的标记序列与嵌套索引树；内置嵌套深度上限、格式演进别名映射与异常同步恢复。
 - **页码单调性与举证版本核验**：基于 SQLite WAL 持久化案卷修订版本与有效证据清单，核验页码单调递增、引证页码范围与作废/撤回证据拦截；补充举证升版或回滚时自动隔离旧版未闭合引文。
 - **叶子早吐与跨页整组缓冲裁决**：顶层叶子证据节点经校验通过后增量早吐落盘，跨页交叉引用、反驳段与复合证据组完整缓冲核验通过后再原子提交，异常片段局部隔离至隔离库而不破坏同流后续引文。
+- **重传回执与可核查收件清单**：以提交幂等键 + 全量字节 SHA-256 管理收件回执（`pending/valid/rejected/superseded`）。原样重传直接返回存档回执且不重复入卷；同键篡改声明页码、引文或改引撤回/作废证据一律拦截并审计；案卷升版/回滚竞争中未生效的旧版回执自动置为 `superseded`，绝不对现行案卷生效。回执、逐项清单与每次尝试均持久化，进程重启后完整可查。
+- **隔离记录零覆盖**：隔离库以唯一事件 ID 追加写入并保留内容指纹，同一字节位置因不同理由（如页码倒跳与编号未登记）产生的多条记录全部保留，重启后仍可逐条核查。
 
 ## 目录结构
 
@@ -25,10 +27,11 @@
 │   ├── exhibit_tree_fsm/             # 案件目录/证据组/子引文树形状态机
 │   ├── anchor_consistency_guard/     # 页码单调、证据存在性与版本规则核验
 │   ├── tree_emit_arbiter/            # 叶子早吐与整组缓冲提交裁决
-│   ├── unclosed_cite_vault/          # 异常引文隔离库与流同步恢复
+│   ├── unclosed_cite_vault/          # 异常引文隔离库与流同步恢复（追加写、同位置多理由保留）
+│   ├── filing_receipt_ledger/        # 重传收件回执台账、内容哈希防偷换与书记员收件清单
 │   ├── arbitration_wal_store/        # SQLite WAL 案卷修订链与幂等索引库
 │   ├── coordinator.py                # 端到端流式管线编排器
-│   ├── cli.py                        # 命令行入口（demo / bench / fuzz / serve）
+│   ├── cli.py                        # 命令行入口（demo / filing / bench / fuzz / serve）
 │   └── http_api.py                   # 标准库 HTTP 服务与质证查询接口
 └── tests/                            # 各子系统独立单元测试与 CLI/HTTP 集成测试
 ```
@@ -43,6 +46,9 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行端到端仲裁举证流演示
 PYTHONPATH=src python3 -m arbitration_exhibit_nlp.cli demo
+
+# 运行重传回执/防偷换/升版失效收件流程演示
+PYTHONPATH=src python3 -m arbitration_exhibit_nlp.cli filing
 
 # 运行吞吐、P95 时延与峰值内存基准测试
 PYTHONPATH=src python3 -m arbitration_exhibit_nlp.cli bench --items 600
@@ -72,5 +78,8 @@ docker compose down --remove-orphans
 | `POST /api/v1/revisions` | 发布或升级案号举证修订版本与有效证据清单（支持乐观锁） |
 | `POST /api/v1/revisions/rollback` | 回滚案号至历史举证修订版本并隔离未闭合旧版会话 |
 | `POST /api/v1/streams/ingest` | 提交分块或完整举证引文流并返回索引树与隔离明细 |
+| `POST /api/v1/filings` | 以提交幂等键提交整包举证，返回收件回执；原样重传不重复入卷，篡改返回 `409 filing_content_conflict` |
 | `GET /api/v1/dockets/<docket_id>/tree` | 查询指定案号已落盘的质证索引树 |
-| `GET /api/v1/dockets/<docket_id>/quarantine` | 查询指定案号被隔离的异常或未闭合引文记录 |
+| `GET /api/v1/dockets/<docket_id>/quarantine` | 查询指定案号被隔离的异常或未闭合引文记录（同位置多理由全保留） |
+| `GET /api/v1/dockets/<docket_id>/receipts` | 列出案号下全部收件回执 |
+| `GET /api/v1/dockets/<docket_id>/receipts/<submission_id>` | 查询单份回执、逐项可核查收件清单与全部重传尝试 |

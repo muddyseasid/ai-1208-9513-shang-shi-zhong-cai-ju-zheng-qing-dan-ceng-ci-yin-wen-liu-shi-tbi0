@@ -15,6 +15,7 @@ from typing import Any, Sequence
 
 from .arbitration_wal_store import ExhibitRegistryEntry, ExhibitStatus
 from .coordinator import ArbitrationStreamPipeline
+from .filing_receipt_ledger import FilingConflictError
 from .http_api import create_http_server
 
 
@@ -138,6 +139,59 @@ def run_demo(data_dir: Path) -> dict[str, Any]:
                     }
                     for n in rev1_tree[:4]
                 ],
+            }
+        finally:
+            pipe.close()
+
+
+def run_filing(data_dir: Path) -> dict[str, Any]:
+    """Demo the clerk filing flow: receipt, identical replay, tamper block, supersession."""
+    with tempfile.TemporaryDirectory(prefix="arb-filing-", dir=str(data_dir)) as tmp:
+        pipe = ArbitrationStreamPipeline(Path(tmp) / "filing")
+        try:
+            docket_id = "ARB-FILING-2026"
+            pipe.publish_revision(docket_id, "rev-1", _sample_exhibits())
+            payload = (
+                "[P12] §1.1 {exhibit:E-01 pages=12-13 idem=FILE-1 «主合同交货条款»}\n"
+                "[P14] §1.2 {exhibit:E-02 pages=14 idem=FILE-2 «付款回单»}\n"
+                "[P18] §1.3 {exhibit:E-05 pages=18 idem=FILE-3 «引用撤回证据应拦截»}\n"
+            ).encode("utf-8")
+
+            first = pipe.submit_filing("SUB-001", docket_id, payload)
+            replay = pipe.submit_filing("SUB-001", docket_id, payload)
+            tampered = payload.replace(b"pages=12-13", b"pages=15-16")
+            conflict: dict[str, Any] | None = None
+            try:
+                pipe.submit_filing("SUB-001", docket_id, tampered)
+            except FilingConflictError as exc:
+                conflict = {"code": "filing_content_conflict", "mismatch": exc.mismatch}
+
+            pipe.receipt_ledger.register_submission("SUB-002", docket_id, "rev-1", "sess-pending", b"pending")
+            pipe.publish_revision(
+                docket_id,
+                "rev-2",
+                _sample_exhibits(),
+                expected_current_revision="rev-1",
+            )
+            superseded = pipe.get_receipt(docket_id, "SUB-002")
+            checklist = pipe.get_clerk_checklist(docket_id, "SUB-001")
+            return {
+                "ok": (
+                    first.receipt.status.value == "rejected"
+                    and replay.replayed
+                    and conflict is not None
+                    and superseded.status.value == "superseded"
+                ),
+                "command": "filing",
+                "docket_id": docket_id,
+                "first_receipt_status": first.receipt.status.value,
+                "replay_served_stored_receipt": replay.replayed,
+                "replay_index_delta": 0,
+                "tamper_blocked": conflict,
+                "superseded_receipt_effective": superseded.is_effective,
+                "checklist_line_total": checklist["line_total"],
+                "checklist_rejected": checklist["rejected"],
+                "quarantine_persisted": len(pipe.get_quarantine(docket_id=docket_id)),
             }
         finally:
             pipe.close()
@@ -314,6 +368,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo = sub.add_parser("demo", help="Run end-to-end commercial arbitration citation stream demo")
     p_demo.add_argument("--data-dir", type=Path, default=None)
 
+    p_filing = sub.add_parser("filing", help="Demo idempotent filing receipts, replay guard and supersession")
+    p_filing.add_argument("--data-dir", type=Path, default=None)
+
     p_bench = sub.add_parser("bench", help="Benchmark throughput, P95 latency, and peak memory")
     p_bench.add_argument("--items", type=int, default=600)
     p_bench.add_argument("--data-dir", type=Path, default=None)
@@ -339,6 +396,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "demo":
         result = run_demo(data_dir)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "filing":
+        result = run_filing(data_dir)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 1
 

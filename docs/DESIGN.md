@@ -51,7 +51,8 @@
 - **`exhibit_tree_fsm`**：下推层次状态机。将词法流构造成案卷目录、证据组、叶子证据、交叉引用与反驳子树的层级结构，施加最大嵌套深度限制，完成历史字段别名标准化，并在遇到未闭合块或非法转移时产出结构化异常而非污染栈状态。
 - **`anchor_consistency_guard`**：业务规则与锚点一致性校验器。结合当前修订版的证据清单核验编号是否存在及是否已被撤回/作废、页码锚点单调性、引用页码落点区间、反驳理由完整性及会话版本新鲜度。
 - **`tree_emit_arbiter`**：增量早吐与整组缓冲提交裁决器。对顶层独立叶子证据执行早吐提交；对证据组、反驳块和跨页交叉引用执行全子树缓冲与原子提交；生成确定性幂等键防止重复流重复写入。
-- **`unclosed_cite_vault`**：异常引文隔离库与流同步恢复器。将未闭合嵌套引文、超深嵌套、乱跳页码、非法或作废编号、截断尾包及旧版陈旧残帧登记到内存环形缓冲与 SQLite 隔离表，并计算下一个安全锚点边界以恢复同流后续帧解析。
+- **`unclosed_cite_vault`**：异常引文隔离库与流同步恢复器。将未闭合嵌套引文、超深嵌套、乱跳页码、非法或作废编号、截断尾包及旧版陈旧残帧登记到内存环形缓冲与 SQLite 隔离表，并计算下一个安全锚点边界以恢复同流后续帧解析。隔离记录采用唯一事件 ID 追加写并保存内容指纹，同一位置的不同理由互不覆盖。
+- **`filing_receipt_ledger`**：重传收件回执台账。对整包举证计算与切分无关的 SHA-256 内容哈希，维护 `pending/valid/rejected/superseded` 状态机、逐项书记员收件清单与每次注册/重放/冲突/定稿尝试的审计链。原样重放短路返回存档回执且不重复入卷；同键字节不一致判为偷换并阻断；升版/回滚竞争中将绑定旧版本的未生效回执原子置为 `superseded`，所有状态均落 SQLite 持久化。
 
 ## 3. 版本传播与故障隔离路径
 
@@ -59,3 +60,11 @@
 2. **解析与核验**：`utf8_anchor_tracker` -> `nested_quote_lexer` -> `exhibit_tree_fsm` 产出带双锚点的候选节点树，`anchor_consistency_guard` 按绑定版本核验。
 3. **裁决与提交**：`tree_emit_arbiter` 调用 `arbitration_wal_store.commit_nodes_atomic`，事务内再次核对数据库当前有效修订号与会话绑定版本一致，写入节点并推进字节/字符/页码水位。
 4. **升版与回滚隔离**：当仲裁当事人提交补充举证触发升版或回滚时，`arbitration_wal_store` 原子切换有效修订号并将旧版活跃会话置为 `invalidated`；下游 `docket_stream_intake` 与 `exhibit_tree_fsm` 立刻提取未完结半截引文移交 `unclosed_cite_vault` 落库隔离，阻止陈旧半帧污染新版质证索引树。
+
+## 4. 收件回执裁决与重传防护路径
+
+1. **登记与短路**：`ArbitrationStreamPipeline.submit_filing` 先经 `FilingReceiptLedger.register_submission` 按 `(docket_id, submission_id)` 查台账。新提交写入 `pending` 回执与 `registered` 尝试；哈希一致的重传直接返回存档回执（`replay_accepted`），完全跳过解析与落盘，保证不重复入卷。
+2. **偷换拦截**：同键但 `sha256` 不一致时记录 `conflict_blocked` 并抛出 `FilingConflictError`，原回执与索引保持不变。HTTP 层映射为 `409 filing_content_conflict`，回传期望/实际双哈希。
+3. **逐项清单生成**：管线把裁决结果映射为收件清单行——`emitted_events` 中未去重项为 `accepted`、去重项为 `deduplicated`、隔离项按各自 `fault_code/reason` 落 `rejected`；同位置多理由保留为多行。
+4. **生效裁决**：`finalize_submission` 在定稿时再次读取数据库当前激活版本——与绑定版本不一致则置 `superseded`（永不生效，旧版节点仍可按历史版本审计）；有拒绝项置 `rejected`；否则置 `valid`。系统据此决定何时发出有效回执，未收齐或存在冲突的引文组不会提前得到 `valid`。
+5. **并发与持久化**：所有台账写操作在 WAL 存储的 `BEGIN IMMEDIATE` 事务内完成；升版/回滚事务同事务调用 `mark_receipts_superseded`，使「案卷升版与重传并发时旧版回执不能生效」与版本切换原子化。回执、清单行、尝试、隔离记录均在 SQLite，进程重启后经 `load_receipt/list_receipts/get_clerk_checklist` 完整恢复。
