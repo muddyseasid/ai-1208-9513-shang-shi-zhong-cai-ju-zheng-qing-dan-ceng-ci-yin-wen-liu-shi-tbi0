@@ -1,0 +1,42 @@
+{
+  "intake": {
+    "max_session_buffer_bytes": 65536,
+    "max_total_buffer_bytes": 2097152,
+    "drain_chunk_bytes": 4096,
+    "max_active_sessions": 256
+  },
+  "decoder": {
+    "strip_leading_bom": true,
+    "allow_gb18030_fallback": true,
+    "replacement_char": "\ufffd",
+    "max_fault_records": 512
+  },
+  "lexer": {
+    "max_token_chars": 8192,
+    "support_legacy_aliases": true
+  },
+  "fsm": {
+    "max_nesting_depth": 6,
+    "max_frame_tokens": 4096,
+    "allow_empty_quotes": false
+  },
+  "guard": {
+    "enforce_monotonic_pages": true,
+    "enforce_registered_page_bounds": true,
+    "require_rebuttal_rationale": true,
+    "reject_revoked_exhibits": true
+  },
+  "arbiter": {
+    "early_emit_top_level_leaf": true,
+    "atomic_bundle_commit": true,
+    "max_staging_nodes": 1024
+  },
+  "vault": {
+    "max_in_memory_records": 1024,
+    "max_excerpt_chars": 240
+  },
+  "storage": {
+    "db_filename": "arbitration_docket.sqlite3",
+    "busy_timeout_ms": 5000
+  }
+}

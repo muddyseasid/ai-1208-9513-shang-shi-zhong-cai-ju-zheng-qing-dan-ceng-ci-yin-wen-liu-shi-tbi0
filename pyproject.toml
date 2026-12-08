@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arbitration-exhibit-nlp"
+version = "1.0.0"
+description = "Incremental hierarchical citation stream parser and dual-anchor indexer for commercial arbitration exhibits."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+arbitration-exhibit-nlp = "arbitration_exhibit_nlp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
